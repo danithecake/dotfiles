@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+#
+# opencode-tun - manage a reverse SSH tunnel to the OpenCode service.
+#
+# Exposes the local OpenCode background server (see "opencode service") on a
+# remote server, so that the OpenCode CLI can reach it over SSH.
+#
+# Author: Daniel Golovachev <danithecake@gmail.com>
+# Maintainer: Daniel Golovachev <danithecake@gmail.com>
+
+set -u
+
+PROG_NAME=$(basename "$0")
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+RUNTIME_DIR="${RUNTIME_DIR%/}"
+PID_FILE="${RUNTIME_DIR}/opencode-tun-${UID}.pid"
+LOG_FILE="${RUNTIME_DIR}/opencode-tun-${UID}.log"
+
+function usage {
+  cat >&2 <<EOF
+Usage: ${PROG_NAME} start [--remote PORT] [--local PORT] [SERVER_USER]@[SERVER_ADDRESS][:[SERVER_PORT]] [-- SSH_ARGS...]
+       ${PROG_NAME} stop
+       ${PROG_NAME} status
+       ${PROG_NAME} -h|--help
+EOF
+}
+
+function help {
+  cat <<EOF
+Usage: ${PROG_NAME} start [--remote PORT] [--local PORT] [SERVER_USER]@[SERVER_ADDRESS][:[SERVER_PORT]] [-- SSH_ARGS...]
+
+Manage a reverse SSH tunnel that exposes the local OpenCode service on a
+remote server, so that the OpenCode CLI can reach it over SSH. Both ends of
+the tunnel are always bound to 127.0.0.1.
+
+Commands:
+  start
+      Start the tunnel in the background. Fails if a tunnel is already running.
+      --remote PORT    Remote port (127.0.0.1:PORT) to forward.
+      --local PORT     Local port of the OpenCode service (127.0.0.1:PORT).
+      [SERVER_USER]@[SERVER_ADDRESS][:[SERVER_PORT]]
+                       SSH user and server address.
+      SSH_ARGS         Optional arguments passed to ssh/autossh.
+
+      The port mapping is always:
+          127.0.0.1:REMOTE_PORT -> 127.0.0.1:LOCAL_PORT
+
+  stop
+      Stop the running tunnel. Fails if no tunnel is running.
+
+  status
+      Print "Active: PID" for a running tunnel or "Not active" otherwise.
+
+  -h, --help
+      Show this help.
+
+Environment:
+  OPENCODE_TUN_REMOTE_PORT  Default value for --remote.
+  OPENCODE_TUN_LOCAL_PORT   Default value for --local.
+  OPENCODE_TUN_SSH_ADDR     Default value for [SERVER_USER]@[SERVER_ADDRESS][:[SERVER_PORT]].
+
+  Command-line arguments take precedence over environment variables.
+
+Notes:
+  Before using this utility, check whether the OpenCode service is already
+  running:
+
+      opencode service status
+
+  If it is not running, start it with:
+
+      opencode service start
+
+  Take the port from the URL printed by "opencode service start" and pass it
+  as --local; the host is always 127.0.0.1. For example, if it prints
+  http://127.0.0.1:49374, use --local 49374.
+
+autossh is used when available in PATH, otherwise the utility falls back to ssh.
+EOF
+}
+
+function is_valid_port {
+  local port="$1"
+
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+
+function parse_target {
+  local spec="$1"
+  local rest
+
+  [[ "$spec" == *"@"* ]] || return 1
+
+  TARGET_USER="${spec%%@*}"
+  rest="${spec#*@}"
+  TARGET_PORT=""
+
+  if [[ "$rest" =~ ^\[(.+)\](:([0-9]+))?$ ]]; then
+    TARGET_HOST="${BASH_REMATCH[1]}"
+    TARGET_PORT="${BASH_REMATCH[3]}"
+  elif [[ "$rest" == *:* && "$rest" != *:*:* ]]; then
+    TARGET_HOST="${rest%%:*}"
+    TARGET_PORT="${rest#*:}"
+  else
+    TARGET_HOST="$rest"
+  fi
+
+  [ -n "$TARGET_USER" ] || return 1
+  [ -n "$TARGET_HOST" ] || return 1
+
+  if [ -n "$TARGET_PORT" ]; then
+    [[ "$TARGET_PORT" =~ ^[0-9]+$ ]] || return 1
+    [ "$TARGET_PORT" -ge 1 ] && [ "$TARGET_PORT" -le 65535 ] || return 1
+  fi
+
+  return 0
+}
+
+function is_alive {
+  local pid="$1"
+
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+function is_running {
+  local pid
+  local comm
+
+  [ -s "$PID_FILE" ] || return 1
+
+  pid=$(cat "$PID_FILE")
+  is_alive "$pid" || return 1
+
+  comm=$(ps -o comm= -p "$pid" 2>/dev/null)
+
+  case "$(basename "${comm:-}")" in
+    autossh|ssh) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+function descendants {
+  local parent="$1"
+  local child
+
+  for child in $(ps -axo pid=,ppid= | awk -v p="$parent" '$2 == p { print $1 }'); do
+    printf '%s\n' "$child"
+    descendants "$child"
+  done
+}
+
+function cmd_start {
+  local -a positional=()
+  local -a extra=()
+  local -a cmd=()
+  local remote_port=""
+  local local_port=""
+  local ssh_addr=""
+  local tool
+  local pid
+  local i
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --)
+        shift
+        extra=("$@")
+        break
+        ;;
+      --remote)
+        if [ $# -lt 2 ]; then
+          echo "Error: '--remote' requires a port" >&2
+          exit 1
+        fi
+
+        remote_port="$2"
+        shift 2
+        ;;
+      --remote=*)
+        remote_port="${1#*=}"
+        shift
+        ;;
+      --local)
+        if [ $# -lt 2 ]; then
+          echo "Error: '--local' requires a port" >&2
+          exit 1
+        fi
+
+        local_port="$2"
+        shift 2
+        ;;
+      --local=*)
+        local_port="${1#*=}"
+        shift
+        ;;
+      -*)
+        echo "Error: unknown option '$1'" >&2
+        usage
+        exit 1
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [ ${#positional[@]} -gt 1 ]; then
+    echo "Error: 'start' accepts at most one positional argument, got ${#positional[@]}" >&2
+    usage
+    exit 1
+  fi
+
+  remote_port="${remote_port:-${OPENCODE_TUN_REMOTE_PORT:-}}"
+  local_port="${local_port:-${OPENCODE_TUN_LOCAL_PORT:-}}"
+
+  if [ ${#positional[@]} -eq 1 ]; then
+    ssh_addr="${positional[0]}"
+  else
+    ssh_addr="${OPENCODE_TUN_SSH_ADDR:-}"
+  fi
+
+  if [ -z "$remote_port" ]; then
+    echo "Error: remote port is required (use --remote or set OPENCODE_TUN_REMOTE_PORT)" >&2
+    exit 1
+  fi
+
+  if ! is_valid_port "$remote_port"; then
+    echo "Error: invalid remote port '${remote_port}' (expected 1-65535)" >&2
+    exit 1
+  fi
+
+  if [ -z "$local_port" ]; then
+    echo "Error: local port is required (use --local or set OPENCODE_TUN_LOCAL_PORT)" >&2
+    exit 1
+  fi
+
+  if ! is_valid_port "$local_port"; then
+    echo "Error: invalid local port '${local_port}' (expected 1-65535)" >&2
+    exit 1
+  fi
+
+  if [ -z "$ssh_addr" ]; then
+    echo "Error: server address is required (use USER@ADDRESS[:PORT] or set OPENCODE_TUN_SSH_ADDR)" >&2
+    exit 1
+  fi
+
+  if ! parse_target "$ssh_addr"; then
+    echo "Error: invalid server address '${ssh_addr}' (expected USER@ADDRESS[:PORT])" >&2
+    exit 1
+  fi
+
+  if is_running; then
+    echo "Error: tunnel is already running (PID $(cat "$PID_FILE"))" >&2
+    exit 1
+  fi
+
+  rm -f "$PID_FILE"
+
+  if command -v autossh >/dev/null 2>&1; then
+    tool=autossh
+  elif command -v ssh >/dev/null 2>&1; then
+    tool=ssh
+  else
+    echo "Error: neither 'autossh' nor 'ssh' was found in PATH" >&2
+    exit 1
+  fi
+
+  cmd=("$tool")
+
+  if [ "$tool" == "autossh" ]; then
+    cmd+=(-M 0)
+  fi
+
+  cmd+=(-N -T -R "127.0.0.1:${remote_port}:127.0.0.1:${local_port}")
+
+  if [ -n "$TARGET_PORT" ]; then
+    cmd+=(-p "$TARGET_PORT")
+  fi
+
+  if [ ${#extra[@]} -gt 0 ]; then
+    cmd+=("${extra[@]}")
+  fi
+
+  cmd+=("${TARGET_USER}@${TARGET_HOST}")
+
+  umask 077
+
+  : >"$LOG_FILE"
+
+  nohup "${cmd[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
+  pid=$!
+
+  echo "$pid" >"$PID_FILE"
+
+  disown "$pid" 2>/dev/null
+
+  sleep 1
+
+  if ! is_running; then
+    rm -f "$PID_FILE"
+    echo "Error: failed to start the tunnel" >&2
+
+    if [ -s "$LOG_FILE" ]; then
+      echo "Last lines of ${LOG_FILE}:" >&2
+      tail -n 20 "$LOG_FILE" >&2
+    fi
+
+    exit 1
+  fi
+
+  echo "Tunnel started (PID ${pid})"
+}
+
+function cmd_stop {
+  local pid
+  local children
+  local child
+  local alive
+  local i
+
+  if ! is_running; then
+    rm -f "$PID_FILE"
+    echo "Error: no active tunnel" >&2
+    exit 1
+  fi
+
+  pid=$(cat "$PID_FILE")
+  children=$(descendants "$pid")
+
+  kill "$pid" $children 2>/dev/null
+
+  for i in {1..25}; do
+    alive=0
+
+    if is_alive "$pid"; then
+      alive=1
+    fi
+
+    for child in $children; do
+      if is_alive "$child"; then
+        alive=1
+      fi
+    done
+
+    [ "$alive" -eq 0 ] && break
+
+    sleep 0.2
+  done
+
+  if [ "$alive" -ne 0 ]; then
+    kill -9 "$pid" $children 2>/dev/null
+  fi
+
+  rm -f "$PID_FILE"
+
+  echo "Tunnel stopped (PID ${pid})"
+}
+
+function cmd_status {
+  if is_running; then
+    echo "Active: $(cat "$PID_FILE")"
+  else
+    rm -f "$PID_FILE"
+    echo "Not active"
+  fi
+}
+
+case "${1:-}" in
+  start)
+    shift
+    cmd_start "$@"
+    ;;
+  stop)
+    shift
+    cmd_stop "$@"
+    ;;
+  status)
+    shift
+    cmd_status "$@"
+    ;;
+  -h|--help)
+    help
+    ;;
+  *)
+    if [ -n "${1:-}" ]; then
+      echo "Error: unknown command '${1}'" >&2
+    fi
+
+    usage
+    exit 1
+    ;;
+esac
